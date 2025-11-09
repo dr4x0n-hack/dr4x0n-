@@ -1,0 +1,402 @@
+<!doctype html>
+<html lang="uz">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Minicraft — Singleplayer (Herobrein)</title>
+<style>
+  :root{
+    --bg:#0a0f13; --panel:#0f1720; --accent:#59ffb6; --muted:#9fb7a6;
+  }
+  html,body{height:100%;margin:0;font-family:monospace;background:var(--bg);color:#e6fff4;}
+  #wrap{display:flex;gap:12px;padding:12px;box-sizing:border-box;height:100%}
+  #gameArea{flex:1;display:flex;align-items:center;justify-content:center}
+  canvas{background:#07121a;border:3px solid #071a22;box-shadow:0 6px 18px rgba(0,0,0,.6)}
+  #hud{width:300px;background:linear-gradient(180deg,var(--panel),#0b1116);padding:12px;border-radius:8px;border:1px solid rgba(255,255,255,0.03)}
+  h1{font-size:18px;margin:0 0 8px 0;color:var(--accent)}
+  .small{font-size:13px;color:var(--muted);margin-bottom:8px}
+  .info{background:rgba(255,255,255,0.02);padding:8px;border-radius:6px;margin-bottom:10px;font-size:13px}
+  .inv{display:flex;gap:8px}
+  .slot{width:60px;height:60px;border-radius:6px;background:rgba(255,255,255,0.03);display:flex;align-items:center;justify-content:center;flex-direction:column;cursor:pointer}
+  .slot.active{outline:2px solid var(--accent)}
+  .slot .count{font-size:12px;color:var(--muted);margin-top:6px}
+  #controls{margin-top:12px;font-size:13px}
+  button{background:#0b1320;border:1px solid rgba(255,255,255,0.04);color:var(--accent);padding:6px 8px;border-radius:6px;cursor:pointer}
+  footer{position:absolute;left:12px;bottom:10px;color:#6f8f7b;font-size:12px}
+  .hint{color:#9fb7a6;font-size:13px;margin-top:8px}
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div id="gameArea">
+    <canvas id="c" width="800" height="480"></canvas>
+  </div>
+
+  <div id="hud">
+    <h1>Minicraft — Singleplayer</h1>
+    <div class="small">O‘yinchi: <strong id="playerName">Herobrein</strong></div>
+
+    <div class="info">
+      <div><strong>Pozitsiya:</strong> <span id="pos">x:0 y:0</span></div>
+      <div><strong>Sog'liq:</strong> <span id="hp">100</span>/100</div>
+    </div>
+
+    <div><strong>Inventar</strong></div>
+    <div class="inv" id="inv"></div>
+
+    <div id="controls">
+      <div class="hint">Harakat: WASD yoki o'q tugmalari — Qazish: chap sichqon tugma — Qo‘yish: o‘ng sichqon tugma</div>
+      <div style="margin-top:8px">
+        <button id="saveBtn">Saqlash (localStorage)</button>
+        <button id="loadBtn">Yuklash</button>
+        <button id="resetBtn">Yangi dunyo</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<footer>dr4x0n | Herobrein singleplayer demo</footer>
+
+<script>
+// --- Soddalashtirilgan singleplayer "minicraft" demo ---
+// Har bir narsa bitta faylda, ishlatish uchun faylni oching.
+// Player nomi: Herobrein (o'zgartirmasangiz shu bo'ladi)
+
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+
+const TILE = 32;
+const MAP_COLS = 30; // 30 * 32 = 960 (we'll draw portion via camera)
+const MAP_ROWS = 20;
+const WORLD_W = MAP_COLS * TILE;
+const WORLD_H = MAP_ROWS * TILE;
+
+// generate simple map: 0 = air, 1 = dirt, 2 = stone, 3 = grass
+let map = [];
+function genMap(seed=true){
+  map = new Array(MAP_ROWS).fill(0).map(()=>new Array(MAP_COLS).fill(0));
+  for(let y=0;y<MAP_ROWS;y++){
+    for(let x=0;x<MAP_COLS;x++){
+      if (y > Math.floor(MAP_ROWS*0.6)) map[y][x] = 2; // stone deep
+      else if (y > Math.floor(MAP_ROWS*0.45)) map[y][x] = 1; // dirt
+      else map[y][x] = 0; // air
+    }
+  }
+  // surface: grass layer
+  for(let x=0;x<MAP_COLS;x++){
+    let gy = Math.max(0, Math.floor(MAP_ROWS*0.45));
+    map[gy][x] = 3;
+  }
+  // random small caves and dirt pockets
+  for(let i=0;i<200;i++){
+    const rx = Math.floor(Math.random()*MAP_COLS);
+    const ry = Math.floor(Math.random()*MAP_ROWS);
+    map[ry][rx] = Math.random()<0.6 ? 0 : map[ry][rx];
+  }
+}
+
+genMap();
+
+// player
+const player = {
+  name: 'Herobrein',
+  x: TILE * 5 + TILE/2,
+  y: TILE * 5 + TILE/2,
+  w: 20,
+  h: 26,
+  speed: 2.6,
+  hp: 100
+};
+
+// camera (centered on player)
+const cam = { x:0, y:0, w:canvas.width, h:canvas.height };
+
+function clamp(v,a,b){ return Math.max(a,Math.min(b,v)); }
+
+// inventory: simple array of slots
+let inventory = [
+  {id:1, name:'Dirt', count:10},
+  {id:2, name:'Stone', count:6},
+  {id:0, name:'Empty', count:0}
+];
+let activeSlot = 0;
+
+// UI refs
+const invEl = document.getElementById('inv');
+const posEl = document.getElementById('pos');
+const hpEl = document.getElementById('hp');
+document.getElementById('playerName').textContent = player.name;
+
+// render inventory
+function renderInv(){
+  invEl.innerHTML = '';
+  inventory.forEach((s,i)=>{
+    const slot = document.createElement('div');
+    slot.className = 'slot' + (i===activeSlot ? ' active' : '');
+    slot.dataset.i = i;
+    slot.innerHTML = `<div style="font-size:14px">${s.name}</div><div class="count">${s.count}</div>`;
+    slot.onclick = ()=>{ activeSlot = i; renderInv(); };
+    invEl.appendChild(slot);
+  });
+}
+renderInv();
+
+// input
+const keys = {};
+window.addEventListener('keydown', e=>{ keys[e.key.toLowerCase()] = true; });
+window.addEventListener('keyup', e=>{ keys[e.key.toLowerCase()] = false; });
+
+// mouse interactions
+let mouse = {x:0,y:0,left:false,right:false};
+canvas.addEventListener('mousemove',(e)=>{
+  const r = canvas.getBoundingClientRect();
+  mouse.x = (e.clientX - r.left);
+  mouse.y = (e.clientY - r.top);
+});
+canvas.addEventListener('mousedown',(e)=>{
+  if (e.button === 0) mouse.left = true;
+  if (e.button === 2) mouse.right = true;
+});
+canvas.addEventListener('mouseup',(e)=>{
+  if (e.button === 0) mouse.left = false;
+  if (e.button === 2) mouse.right = false;
+});
+canvas.addEventListener('contextmenu', e=>e.preventDefault());
+
+// convert screen mouse -> world tile coords
+function mouseToTile(mx,my){
+  const worldX = cam.x + mx;
+  const worldY = cam.y + my;
+  const tx = Math.floor(worldX / TILE);
+  const ty = Math.floor(worldY / TILE);
+  return {tx,ty};
+}
+
+// mining/placing logic (simple cooldown)
+let interactCooldown = 0;
+function interact(){
+  if (interactCooldown>0) return;
+  const {tx,ty} = mouseToTile(mouse.x, mouse.y);
+  if (tx<0||tx>=MAP_COLS||ty<0||ty>=MAP_ROWS) return;
+  if (mouse.left){
+    // dig: get block and add to inventory if collectible
+    const id = map[ty][tx];
+    if (id > 0){
+      // add to inventory (merge)
+      const slotIdx = inventory.findIndex(s=>s.id===id);
+      if (slotIdx>=0) inventory[slotIdx].count++;
+      else {
+        // replace empty slot
+        const empty = inventory.find(s=>s.id===0);
+        if (empty) { empty.id=id; empty.name = id===1? 'Dirt' : id===2 ? 'Stone' : 'Block'; empty.count=1; }
+      }
+      map[ty][tx] = 0;
+      renderInv();
+      interactCooldown = 12;
+    }
+  } else if (mouse.right){
+    // place from active slot
+    const slot = inventory[activeSlot];
+    if (slot && slot.id>0 && slot.count>0){
+      // place only if target empty
+      if (map[ty][tx] === 0){
+        map[ty][tx] = slot.id;
+        slot.count--;
+        if (slot.count<=0){ slot.id=0; slot.name='Empty'; slot.count=0; }
+        renderInv();
+        interactCooldown = 12;
+      }
+    }
+  }
+}
+
+// draw tile
+function drawTile(id,x,y){
+  if (id===0) return;
+  const px = x * TILE - cam.x;
+  const py = y * TILE - cam.y;
+  ctx.save();
+  // different tiles
+  if (id===1){ // dirt
+    ctx.fillStyle = '#6b3f2b';
+    ctx.fillRect(px,py,TILE,TILE);
+    ctx.fillStyle = '#5a2f1d';
+    ctx.fillRect(px+2,py+TILE-6,TILE-4,4);
+  } else if (id===2){ // stone
+    ctx.fillStyle = '#6d7880';
+    ctx.fillRect(px,py,TILE,TILE);
+    ctx.fillStyle = '#5a6570';
+    ctx.fillRect(px+4,py+4,10,8);
+  } else if (id===3){ // grass
+    ctx.fillStyle = '#4c772a';
+    ctx.fillRect(px,py, TILE, TILE);
+    ctx.fillStyle = '#2f4f14';
+    ctx.fillRect(px,py+18,TILE,6);
+  } else {
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(px,py,TILE,TILE);
+  }
+  ctx.restore();
+}
+
+// update & draw loop
+function update(){
+  // movement
+  let dx=0, dy=0;
+  if (keys['w']||keys['arrowup']) dy -= 1;
+  if (keys['s']||keys['arrowdown']) dy += 1;
+  if (keys['a']||keys['arrowleft']) dx -= 1;
+  if (keys['d']||keys['arrowright']) dx += 1;
+  if (dx!==0 && dy!==0){
+    // normalize for diagonal
+    dx *= 0.71; dy *= 0.71;
+  }
+  player.x += dx * player.speed;
+  player.y += dy * player.speed;
+
+  // clamp inside world
+  player.x = clamp(player.x, player.w/2, WORLD_W - player.w/2);
+  player.y = clamp(player.y, player.h/2, WORLD_H - player.h/2);
+
+  // camera center
+  cam.x = player.x - cam.w/2;
+  cam.y = player.y - cam.h/2;
+  cam.x = clamp(cam.x, 0, Math.max(0, WORLD_W - cam.w));
+  cam.y = clamp(cam.y, 0, Math.max(0, WORLD_H - cam.h));
+
+  // interactions
+  if (mouse.left || mouse.right) interact();
+  if (interactCooldown>0) interactCooldown--;
+
+  // UI
+  posEl.textContent = `x:${Math.floor(player.x)} y:${Math.floor(player.y)}`;
+  hpEl.textContent = player.hp;
+}
+
+function draw(){
+  // clear
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+
+  // sky gradient
+  const g = ctx.createLinearGradient(0,0,0,canvas.height);
+  g.addColorStop(0,'#071a2a'); g.addColorStop(1,'#021018');
+  ctx.fillStyle = g; ctx.fillRect(0,0,canvas.width,canvas.height);
+
+  // draw visible tiles
+  const startCol = Math.floor(cam.x / TILE);
+  const endCol = Math.ceil((cam.x + cam.w) / TILE);
+  const startRow = Math.floor(cam.y / TILE);
+  const endRow = Math.ceil((cam.y + cam.h) / TILE);
+
+  for(let y = startRow; y < endRow; y++){
+    for(let x = startCol; x < endCol; x++){
+      if (x<0||x>=MAP_COLS||y<0||y>=MAP_ROWS) continue;
+      drawTile(map[y][x], x, y);
+    }
+  }
+
+  // draw grid lightly
+  ctx.strokeStyle = 'rgba(255,255,255,0.03)';
+  for(let x = ( - (cam.x % TILE) ); x < canvas.width; x += TILE){
+    ctx.beginPath(); ctx.moveTo(x,0); ctx.lineTo(x,canvas.height); ctx.stroke();
+  }
+  for(let y = ( - (cam.y % TILE) ); y < canvas.height; y += TILE){
+    ctx.beginPath(); ctx.moveTo(0,y); ctx.lineTo(canvas.width,y); ctx.stroke();
+  }
+
+  // draw player (simple)
+  const px = player.x - cam.x;
+  const py = player.y - cam.y;
+  // shadow
+  ctx.fillStyle = 'rgba(0,0,0,0.25)';
+  ctx.beginPath(); ctx.ellipse(px, py + player.h/2, 18, 6, 0, 0, Math.PI*2); ctx.fill();
+  // body
+  ctx.fillStyle = '#ffd166';
+  ctx.fillRect(px - player.w/2, py - player.h/2, player.w, player.h);
+  // eyes
+  ctx.fillStyle = '#000';
+  ctx.fillRect(px-6, py-4, 3, 3);
+  ctx.fillRect(px+3, py-4, 3, 3);
+  // name
+  ctx.fillStyle = '#e7ffdf';
+  ctx.font = '14px monospace';
+  const name = player.name;
+  ctx.fillText(name, px - ctx.measureText(name).width/2, py - player.h/2 - 8);
+
+  // highlight hovered tile
+  const {tx,ty} = mouseToTile(mouse.x, mouse.y);
+  if (tx>=0&&tx<MAP_COLS&&ty>=0&&ty<MAP_ROWS){
+    const sx = tx * TILE - cam.x;
+    const sy = ty * TILE - cam.y;
+    ctx.strokeStyle = 'rgba(255,255,255,0.35)';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(sx+1, sy+1, TILE-2, TILE-2);
+    ctx.lineWidth = 1;
+  }
+
+  // HUD small: active slot preview
+  const slot = inventory[activeSlot];
+  ctx.fillStyle = 'rgba(0,0,0,0.4)';
+  ctx.fillRect(canvas.width-120, canvas.height-80, 110, 70);
+  ctx.fillStyle = '#fff';
+  ctx.font = '12px monospace';
+  ctx.fillText('Active: ' + (slot.id? slot.name : 'Empty'), canvas.width-110, canvas.height-50);
+  ctx.fillText('Count: ' + slot.count, canvas.width-110, canvas.height-32);
+}
+
+function loop(){
+  update();
+  draw();
+  requestAnimationFrame(loop);
+}
+loop();
+
+// Save / load / reset
+document.getElementById('saveBtn').onclick = ()=>{
+  const save = {
+    map, player, inventory, activeSlot
+  };
+  localStorage.setItem('minicraft_save', JSON.stringify(save));
+  alert('Dunyo saqlandi (localStorage)');
+};
+document.getElementById('loadBtn').onclick = ()=>{
+  const raw = localStorage.getItem('minicraft_save');
+  if (!raw){ alert('Saqlangan dunyo topilmadi'); return; }
+  try{
+    const s = JSON.parse(raw);
+    map = s.map || map;
+    player.x = s.player?.x ?? player.x;
+    player.y = s.player?.y ?? player.y;
+    player.hp = s.player?.hp ?? player.hp;
+    inventory = s.inventory || inventory;
+    activeSlot = s.activeSlot ?? activeSlot;
+    renderInv();
+    alert('Dunyo yuklandi');
+  }catch(e){
+    alert('Yuklashda xato: ' + e.message);
+  }
+};
+document.getElementById('resetBtn').onclick = ()=>{
+  if (!confirm('Yangi dunyo yaratilsinmi? Saqlanmagan o‘zgarishlar yo‘qoladi.')) return;
+  genMap();
+  player.x = TILE*5 + TILE/2;
+  player.y = TILE*5 + TILE/2;
+  inventory = [{id:1,name:'Dirt',count:8},{id:2,name:'Stone',count:4},{id:0,name:'Empty',count:0}];
+  activeSlot = 0;
+  renderInv();
+};
+
+// quick slot switching with numbers
+window.addEventListener('keydown', (e)=>{
+  if (e.key >= '1' && e.key <= '9'){
+    const idx = parseInt(e.key)-1;
+    if (idx < inventory.length){ activeSlot = idx; renderInv(); }
+  }
+});
+
+// initial inventory fill
+renderInv();
+
+</script>
+</body>
+</html>
